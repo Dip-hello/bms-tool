@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BMS BLE Tool</title>
+<style>
+  body {
+    font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    background: #f4f6f5;
+    margin: 0;
+    padding: 16px;
+    color: #222;
+  }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  p.sub { color: #666; margin-top: 0; font-size: 14px; }
+  .card {
+    background: white;
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 16px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.06);
+  }
+  button {
+    background: #4CAF50;
+    color: white;
+    border: none;
+    padding: 12px 20px;
+    border-radius: 8px;
+    font-size: 15px;
+    cursor: pointer;
+    width: 100%;
+    margin-top: 8px;
+  }
+  button.secondary { background: #607d8b; }
+  button.danger { background: #e53935; }
+  input, select {
+    width: 100%;
+    padding: 10px;
+    border-radius: 8px;
+    border: 1px solid #ccc;
+    font-size: 14px;
+    box-sizing: border-box;
+    margin-top: 6px;
+  }
+  label { font-size: 13px; color: #555; font-weight: 600; }
+  #log {
+    background: #1e1e1e;
+    color: #9fef00;
+    font-family: monospace;
+    font-size: 12px;
+    padding: 10px;
+    border-radius: 8px;
+    height: 220px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+  }
+  .char-item {
+    padding: 8px;
+    border: 1px solid #eee;
+    border-radius: 8px;
+    margin-top: 8px;
+    font-size: 13px;
+  }
+  .char-item button { width: auto; padding: 6px 12px; font-size: 12px; margin: 4px 4px 0 0; }
+  .status { font-weight: 600; }
+  .status.connected { color: #2e7d32; }
+  .status.disconnected { color: #c62828; }
+</style>
+</head>
+<body>
+
+<h1>BMS BLE Tool</h1>
+<p class="sub">Connect directly to a BMS and read/write values. Only use on devices you have permission to test.</p>
+
+<div class="card">
+  <div>Status: <span id="status" class="status disconnected">Not connected</span></div>
+
+  <label>Known/guessed service UUID (add your own if you found one in nRF Connect)</label>
+  <select id="serviceGuess">
+    <option value="0000ffe0-0000-1000-8000-00805f9b34fb">0000ffe0 (common BMS/serial)</option>
+    <option value="0000fff0-0000-1000-8000-00805f9b34fb">0000fff0 (common BMS)</option>
+    <option value="0000ff00-0000-1000-8000-00805f9b34fb">0000ff00 (common BMS)</option>
+    <option value="6e400001-b5a3-f393-e0a9-e50e24dcca9e">6e400001 (Nordic UART)</option>
+  </select>
+  <input type="text" id="customUuid" placeholder="Or type a custom service UUID here">
+
+  <button id="connectBtn">Scan and Connect</button>
+  <button id="disconnectBtn" class="danger" style="display:none;">Disconnect</button>
+</div>
+
+<div class="card" id="charactersticsCard" style="display:none;">
+  <label>Discovered characteristics</label>
+  <div id="charList"></div>
+</div>
+
+<div class="card" id="writeCard" style="display:none;">
+  <label>Selected characteristic</label>
+  <input type="text" id="selectedCharUuid" readonly>
+
+  <label>Hex bytes to write (e.g. A5 40 94 08 00 00 00 00 00 00 00 00 81)</label>
+  <input type="text" id="hexInput" placeholder="A5 40 94 08 ...">
+  <button id="writeBtn">Write bytes</button>
+  <button id="readBtn" class="secondary">Read value</button>
+  <button id="notifyBtn" class="secondary">Subscribe to notifications</button>
+</div>
+
+<div class="card">
+  <label>Log</label>
+  <div id="log"></div>
+</div>
+
+<script>
+let device, server, currentChar;
+
+function log(msg) {
+  const logDiv = document.getElementById('log');
+  const time = new Date().toLocaleTimeString();
+  logDiv.textContent += `[${time}] ${msg}\n`;
+  logDiv.scrollTop = logDiv.scrollHeight;
+}
+
+function hexToBytes(hex) {
+  const clean = hex.replace(/[^0-9a-fA-F]/g, '');
+  const bytes = [];
+  for (let i = 0; i < clean.length; i += 2) {
+    bytes.push(parseInt(clean.substr(i, 2), 16));
+  }
+  return new Uint8Array(bytes);
+}
+
+function bytesToHex(buffer) {
+  return Array.from(new Uint8Array(buffer))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join(' ');
+}
+
+document.getElementById('connectBtn').addEventListener('click', async () => {
+  try {
+    const customUuid = document.getElementById('customUuid').value.trim();
+    const guessedUuid = document.getElementById('serviceGuess').value;
+    const targetService = customUuid || guessedUuid;
+
+    log(`Requesting device, offering service ${targetService}...`);
+
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [targetService]
+    });
+
+    log(`Selected: ${device.name || 'unnamed device'}`);
+    device.addEventListener('gattserverdisconnected', () => {
+      log('Disconnected.');
+      document.getElementById('status').textContent = 'Not connected';
+      document.getElementById('status').className = 'status disconnected';
+      document.getElementById('connectBtn').style.display = 'block';
+      document.getElementById('disconnectBtn').style.display = 'none';
+    });
+
+    server = await device.gatt.connect();
+    log('Connected to GATT server.');
+    document.getElementById('status').textContent = `Connected: ${device.name || device.id}`;
+    document.getElementById('status').className = 'status connected';
+    document.getElementById('connectBtn').style.display = 'none';
+    document.getElementById('disconnectBtn').style.display = 'block';
+
+    const service = await server.getPrimaryService(targetService);
+    log(`Got service ${targetService}. Discovering characteristics...`);
+
+    const characteristics = await service.getCharacteristics();
+    const charListDiv = document.getElementById('charList');
+    charListDiv.innerHTML = '';
+
+    characteristics.forEach(char => {
+      const props = [];
+      if (char.properties.read) props.push('read');
+      if (char.properties.write) props.push('write');
+      if (char.properties.writeWithoutResponse) props.push('writeNoResp');
+      if (char.properties.notify) props.push('notify');
+
+      const div = document.createElement('div');
+      div.className = 'char-item';
+      div.innerHTML = `
+        <div><b>${char.uuid}</b></div>
+        <div>props: ${props.join(', ')}</div>
+        <button data-uuid="${char.uuid}">Select</button>
+      `;
+      div.querySelector('button').addEventListener('click', () => {
+        currentChar = char;
+        document.getElementById('selectedCharUuid').value = char.uuid;
+        document.getElementById('writeCard').style.display = 'block';
+        log(`Selected characteristic ${char.uuid}`);
+      });
+      charListDiv.appendChild(div);
+    });
+
+    document.getElementById('charactersticsCard').style.display = 'block';
+    log(`Found ${characteristics.length} characteristic(s).`);
+
+  } catch (err) {
+    log('Error: ' + err.message);
+  }
+});
+
+document.getElementById('disconnectBtn').addEventListener('click', () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+});
+
+document.getElementById('writeBtn').addEventListener('click', async () => {
+  if (!currentChar) return log('No characteristic selected.');
+  try {
+    const bytes = hexToBytes(document.getElementById('hexInput').value);
+    await currentChar.writeValue(bytes);
+    log(`Wrote: ${bytesToHex(bytes)}`);
+  } catch (err) {
+    log('Write error: ' + err.message);
+  }
+});
+
+document.getElementById('readBtn').addEventListener('click', async () => {
+  if (!currentChar) return log('No characteristic selected.');
+  try {
+    const value = await currentChar.readValue();
+    log(`Read: ${bytesToHex(value.buffer)}`);
+  } catch (err) {
+    log('Read error: ' + err.message);
+  }
+});
+
+document.getElementById('notifyBtn').addEventListener('click', async () => {
+  if (!currentChar) return log('No characteristic selected.');
+  try {
+    await currentChar.startNotifications();
+    currentChar.addEventListener('characteristicvaluechanged', (event) => {
+      log(`Notification: ${bytesToHex(event.target.value.buffer)}`);
+    });
+    log('Subscribed to notifications.');
+  } catch (err) {
+    log('Notify error: ' + err.message);
+  }
+});
+</script>
+</body>
+</html>
